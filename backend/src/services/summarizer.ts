@@ -5,10 +5,6 @@ export interface SummaryOutput {
   summary: string;
 }
 
-/**
- * Pontua português contra inglês, espanhol, indonésio/malaio, italiano, francês e alemão
- * para nunca deixar resumo em língua estrangeira passar.
- */
 export function isPortugueseText(text: string): boolean {
   const norm = text.toLowerCase();
   const words = norm.split(/[^a-zà-ÿ]+/).filter(Boolean);
@@ -34,7 +30,6 @@ export function isPortugueseText(text: string): boolean {
     scores[lang] = score;
   }
 
-  // Diferencial explícito do português (cedilha, til, "não", "também", "pelo/pela")
   const ptSpecific = (norm.match(/[ãõç]/g)?.length ?? 0) * 1.5;
   const ptTotal = scores.pt + ptSpecific;
 
@@ -56,21 +51,19 @@ function targetRangeForMaterial(materialLen: number): { min: number; max: number
   return { min: Math.max(380, Math.floor(materialLen * 0.65)), max: 900, paragraphs: "1 a 2 parágrafos" };
 }
 
-/**
- * Gera manchete reescrita + resumo próprio completo diretamente em português do Brasil
- * a partir do material limpo (mesmo se a fonte estiver em outro idioma).
- * Se o resumo voltar curto demais para o tamanho do material, faz 1 reescrita automática.
- */
 export async function generateOwnSummaryPtBr(
   originalTitle: string,
   sourceName: string,
   fullCleanMaterial: string
 ): Promise<SummaryOutput | null> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) return null;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    console.error("[Summarizer] GEMINI_API_KEY não configurada");
+    return null;
+  }
 
   const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-  const sampled = sampleFullArticleMaterial(fullCleanMaterial, 14000);
+  const sampled = sampleFullArticleMaterial(fullCleanMaterial, 12000);
   const range = targetRangeForMaterial(fullCleanMaterial.length);
 
   const basePrompt = `Você é editor do portal Felipe News. Crie uma MANCHETE REESCRITA com palavras próprias e um RESUMO PRÓPRIO completo em português do Brasil (mesmo se o material estiver em inglês, espanhol ou outro idioma — nunca devolva texto em idioma estrangeiro).
@@ -89,9 +82,8 @@ ${sampled}`;
   let result = await callGeminiJson(apiKey, model, basePrompt);
   if (!result) return null;
 
-  // Reescrita única se voltou curto demais para o tamanho do material
   if (result.summary.length < range.min * 0.78 && fullCleanMaterial.length >= 1200) {
-    const rewritePrompt = `O rascunho abaixo ficou curto demais (${result.summary.length} caracteres) para uma matéria de ${fullCleanMaterial.length} caracteres. Reescreva expandindo entre ${range.min} e ${range.max} caracteres (${range.paragraphs}), trazendo todos os detalhes, números, citações e desdobramentos omitidos do meio e do fim do material.
+    const rewritePrompt = `O rascunho abaixo ficou curto demais (${result.summary.length} caracteres) para uma matéria de ${fullCleanMaterial.length} caracteres. Reescreva expandindo entre ${range.min} e ${range.max} caracteres (${range.paragraphs}), trazendo os detalhes omitidos do meio e do fim do material.
 Responda estritamente em JSON válido: {"rewrittenHeadline":"...","summary":"..."}
 
 RASCUNHO CURTO:
@@ -116,23 +108,31 @@ async function callGeminiJson(
   model: string,
   prompt: string
 ): Promise<SummaryOutput | null> {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-  const resp = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: prompt }] }],
-      generationConfig: {
-        responseMimeType: "application/json",
-        temperature: 0.3,
-      },
-    }),
-  });
-  if (!resp.ok) return null;
-  const data = (await resp.json()) as any;
-  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!rawText) return null;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
   try {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: {
+          responseMimeType: "application/json",
+          temperature: 0.3,
+        },
+      }),
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!resp.ok) {
+      const errBody = await resp.text();
+      console.error(`[Summarizer] Erro Gemini HTTP ${resp.status}: ${errBody.slice(0, 300)}`);
+      return null;
+    }
+    const data = (await resp.json()) as any;
+    const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!rawText) return null;
     const parsed = JSON.parse(rawText);
     if (typeof parsed.rewrittenHeadline === "string" && typeof parsed.summary === "string") {
       return {
@@ -140,8 +140,8 @@ async function callGeminiJson(
         summary: parsed.summary.trim(),
       };
     }
-  } catch {
-    return null;
+  } catch (err) {
+    console.error("[Summarizer] Falha na chamada Gemini:", err);
   }
   return null;
 }
