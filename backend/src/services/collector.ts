@@ -5,9 +5,8 @@ import {
   FRESHNESS_HOURS,
   TabKey,
   UserConfigInput,
-  YOUTUBE_CHANNELS,
 } from "../config/sources";
-import { areDuplicates, canonicalizeUrl, isFinancialStory } from "./dedup";
+import { areDuplicates, canonicalizeUrl } from "./dedup";
 import { stripHtmlQuoteAware } from "./htmlCleaner";
 import { generateOwnSummaryPtBr } from "./summarizer";
 import { cleanupExpiredAudios, ensureArticleAudio, getAudioPublicUrl } from "./audioPipeline";
@@ -48,6 +47,7 @@ export interface StoredSection {
 
 const xmlParser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: "@_" });
 const sectionCache = new Map<string, StoredSection>();
+const inFlightSections = new Map<string, Promise<StoredSection>>();
 
 function getSaoPauloParts(date: Date) {
   const fmt = new Intl.DateTimeFormat("pt-BR", {
@@ -58,8 +58,7 @@ function getSaoPauloParts(date: Date) {
     hour: "2-digit",
     minute: "2-digit",
   });
-  const parts = Object.fromEntries(fmt.formatToParts(date).map((p) => [p.type, p.value]));
-  return parts;
+  return Object.fromEntries(fmt.formatToParts(date).map((p) => [p.type, p.value]));
 }
 
 export function formatUpdatedLabelSp(date = new Date()): string {
@@ -72,8 +71,7 @@ function formatArticleDateLabelSp(published: Date): string {
   const pubP = getSaoPauloParts(published);
   const nowKey = `${nowP.year}-${nowP.month}-${nowP.day}`;
   const pubKey = `${pubP.year}-${pubP.month}-${pubP.day}`;
-  const yestDate = new Date(Date.now() - 24 * 3600 * 1000);
-  const yestP = getSaoPauloParts(yestDate);
+  const yestP = getSaoPauloParts(new Date(Date.now() - 24 * 3600 * 1000));
   const yestKey = `${yestP.year}-${yestP.month}-${yestP.day}`;
 
   if (pubKey === nowKey) return `hoje · ${pubP.day}/${pubP.month}`;
@@ -81,11 +79,8 @@ function formatArticleDateLabelSp(published: Date): string {
   return `${pubP.day}/${pubP.month}`;
 }
 
-/**
- * Corte de frescor no fuso de São Paulo (meia-noite de Brasília do dia mais antigo permitido).
- */
 function isWithinFreshnessSp(published: Date, maxHours: number): boolean {
-  const daysAllowed = Math.floor(maxHours / 24); // 48h -> 2 dias (hoje e ontem); 96h -> 4 dias
+  const daysAllowed = Math.floor(maxHours / 24);
   const nowSp = new Date(new Date().toLocaleString("en-US", { timeZone: "America/Sao_Paulo" }));
   const cutoff = new Date(nowSp);
   cutoff.setHours(0, 0, 0, 0);
@@ -102,8 +97,8 @@ function makeStableSlug(canonicalUrl: string): string {
 async function fetchArticleFullText(url: string): Promise<string> {
   try {
     const resp = await fetch(url, {
-      headers: { "User-Agent": "Mozilla/5.0 (compatible; FelipeNewsBot/1.0)" },
-      signal: AbortSignal.timeout(12000),
+      headers: { "User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36" },
+      signal: AbortSignal.timeout(6000),
     });
     if (!resp.ok) return "";
     const html = await resp.text();
@@ -117,7 +112,7 @@ async function fetchRssItems(feedUrl: string, sourceName: string) {
   try {
     const resp = await fetch(feedUrl, {
       headers: { "User-Agent": "Mozilla/5.0 (compatible; FelipeNewsBot/1.0)" },
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(6000),
     });
     if (!resp.ok) return [];
     const xml = await resp.text();
@@ -156,7 +151,7 @@ function parseCustomSites(csv?: string): { name: string; feedUrl: string }[] {
     });
 }
 
-export async function collectSection(
+async function collectSectionInternal(
   tab: Exclude<TabKey, "top20" | "clima">,
   cfg: UserConfigInput
 ): Promise<StoredSection> {
@@ -164,12 +159,8 @@ export async function collectSection(
   const maxHours = FRESHNESS_HOURS[tab];
   const feeds = [...(DEFAULT_RSS_SOURCES[tab] || [])];
 
-  if (tab === "futebol") {
-    feeds.push(...parseCustomSites(cfg.teamSites));
-  }
-  if (tab === "local") {
-    feeds.push(...parseCustomSites(cfg.localSites));
-  }
+  if (tab === "futebol") feeds.push(...parseCustomSites(cfg.teamSites));
+  if (tab === "local") feeds.push(...parseCustomSites(cfg.localSites));
 
   const fetchedLists = await Promise.all(feeds.map((f) => fetchRssItems(f.feedUrl, f.name)));
   const allCandidates = fetchedLists
@@ -177,62 +168,78 @@ export async function collectSection(
     .filter((item) => isWithinFreshnessSp(item.pubDate, maxHours))
     .sort((a, b) => b.pubDate.getTime() - a.pubDate.getTime());
 
-  const chosen: StoredArticle[] = [];
-  const teamChosen: StoredArticle[] = [];
+  // Dedup rápido antes de baixar as páginas e chamar a IA
+  const uniqueCands: typeof allCandidates = [];
+  for (const cand of allCandidates) {
+    if (uniqueCands.length >= 14) break;
+    const slug = makeStableSlug(canonicalizeUrl(cand.link));
+    const dup = uniqueCands.some((u) =>
+      areDuplicates(
+        { slug: makeStableSlug(canonicalizeUrl(u.link)), sourceUrl: u.link, title: u.title, summary: "" },
+        { slug, sourceUrl: cand.link, title: cand.title, summary: "" }
+      )
+    );
+    if (!dup) uniqueCands.push(cand);
+  }
+
   const teamRegex = cfg.favoriteTeam
     ? new RegExp(cfg.favoriteTeam.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i")
     : null;
 
-  for (const cand of allCandidates) {
-    if (chosen.length + teamChosen.length >= 10) break;
-    const canon = canonicalizeUrl(cand.link);
-    const slug = makeStableSlug(canon);
+  // Processa em paralelo (até 5 matérias por vez) para ficar bem rápido
+  const chosen: StoredArticle[] = [];
+  const teamChosen: StoredArticle[] = [];
+  const batchSize = 5;
 
-    const isDup = [...chosen, ...teamChosen].some((existing) =>
-      areDuplicates(existing, { slug, sourceUrl: cand.link, title: cand.title, summary: "" })
+  for (let i = 0; i < uniqueCands.length && chosen.length + teamChosen.length < 10; i += batchSize) {
+    const batch = uniqueCands.slice(i, i + batchSize);
+    const results = await Promise.all(
+      batch.map(async (cand): Promise<StoredArticle | null> => {
+        const slug = makeStableSlug(canonicalizeUrl(cand.link));
+        const rawBody = await fetchArticleFullText(cand.link);
+        if (rawBody.length < 250) return null;
+
+        const summarized = await generateOwnSummaryPtBr(cand.title, cand.sourceName, rawBody);
+        if (!summarized) return null;
+
+        const existingAudio = getAudioPublicUrl(slug, voice);
+        return {
+          slug,
+          title: summarized.rewrittenHeadline,
+          summary: summarized.summary,
+          sourceName: cand.sourceName,
+          sourceUrl: cand.link,
+          dateLabel: formatArticleDateLabelSp(cand.pubDate),
+          isFavoriteTeam: tab === "futebol" && Boolean(teamRegex?.test(`${cand.title} ${summarized.summary}`)),
+          audioUrl: existingAudio,
+          audioStatus: existingAudio ? "ready" : "generating",
+          publishedAtIso: cand.pubDate.toISOString(),
+          sectionOrigin: tab,
+        };
+      })
     );
-    if (isDup) continue;
 
-    // Coleta o corpo completo da página e gera resumo próprio (descartando o texto original)
-    const rawBody = await fetchArticleFullText(cand.link);
-    if (rawBody.length < 300) continue;
-
-    const summarized = await generateOwnSummaryPtBr(cand.title, cand.sourceName, rawBody);
-    if (!summarized) continue; // Regra: matéria sem resumo válido sai da edição
-
-    const article: StoredArticle = {
-      slug,
-      title: summarized.rewrittenHeadline,
-      summary: summarized.summary,
-      sourceName: cand.sourceName,
-      sourceUrl: cand.link,
-      dateLabel: formatArticleDateLabelSp(cand.pubDate),
-      isFavoriteTeam: tab === "futebol" && Boolean(teamRegex?.test(`${cand.title} ${summarized.summary}`)),
-      audioUrl: getAudioPublicUrl(slug, voice),
-      audioStatus: getAudioPublicUrl(slug, voice) ? "ready" : "generating",
-      publishedAtIso: cand.pubDate.toISOString(),
-      sectionOrigin: tab,
-    };
-
-    // Guard pós-resumo (compara manchete + resumo contra já aceitas)
-    if ([...chosen, ...teamChosen].some((ex) => areDuplicates(ex, article))) continue;
-
-    if (tab === "futebol" && article.isFavoriteTeam && teamChosen.length < 3) {
-      teamChosen.push(article);
-    } else if (chosen.length < (tab === "futebol" ? 7 : 10)) {
-      chosen.push(article);
+    for (const article of results) {
+      if (!article) continue;
+      if ([...chosen, ...teamChosen].some((ex) => areDuplicates(ex, article))) continue;
+      if (tab === "futebol" && article.isFavoriteTeam && teamChosen.length < 3) {
+        teamChosen.push(article);
+      } else if (chosen.length < (tab === "futebol" ? 7 : 10)) {
+        chosen.push(article);
+      }
     }
   }
 
-  // Dispara geração paralela de áudio em segundo plano
   const allNew = [...teamChosen, ...chosen];
-  void Promise.all(
-    allNew.map(async (art) => {
-      const url = await ensureArticleAudio(art.slug, art.title, art.summary, art.sourceName, voice);
-      art.audioUrl = url;
-      art.audioStatus = url ? "ready" : "failed";
-    })
-  );
+  if (process.env.GOOGLE_TTS_API_KEY) {
+    void Promise.all(
+      allNew.map(async (art) => {
+        const url = await ensureArticleAudio(art.slug, art.title, art.summary, art.sourceName, voice);
+        art.audioUrl = url;
+        art.audioStatus = url ? "ready" : "failed";
+      })
+    );
+  }
 
   const section: StoredSection = {
     tab,
@@ -243,22 +250,29 @@ export async function collectSection(
     shorts: [],
   };
 
-  // Se uma seção inteira ficasse sem resumo válido, mantém a edição anterior no ar
   const cacheKey = `${tab}:${cfg.city}:${cfg.favoriteTeam}`;
   const prev = sectionCache.get(cacheKey);
-  if (allNew.length === 0 && prev) {
-    return prev;
-  }
+  if (allNew.length === 0 && prev) return prev;
 
   sectionCache.set(cacheKey, section);
   return section;
 }
 
-/**
- * Monta a Top 20 do Dia com cotas fixas totalizando sempre 20, na ordem exata:
- * Brasil 4, Mundo 3, Economia 3, Futebol 4, [SEU TIME] 3 a 4, Tecnologia 3, Famosos 1
- * (com ZERO duplicatas — nem mesmo exceção financeira).
- */
+export function collectSection(
+  tab: Exclude<TabKey, "top20" | "clima">,
+  cfg: UserConfigInput
+): Promise<StoredSection> {
+  const cacheKey = `${tab}:${cfg.city}:${cfg.favoriteTeam}`;
+  const running = inFlightSections.get(cacheKey);
+  if (running) return running;
+
+  const job = collectSectionInternal(tab, cfg).finally(() => {
+    inFlightSections.delete(cacheKey);
+  });
+  inFlightSections.set(cacheKey, job);
+  return job;
+}
+
 export async function buildTop20(cfg: UserConfigInput, forceRefresh = false): Promise<StoredSection> {
   const sourceTabs: Exclude<TabKey, "top20" | "clima">[] = [
     "brasil",
@@ -269,11 +283,29 @@ export async function buildTop20(cfg: UserConfigInput, forceRefresh = false): Pr
     "famosos",
   ];
 
+  // Dispara todas as 6 abas em paralelo, mas responde em no máximo 16s (antes do timeout de 25s do app)
+  const jobs = sourceTabs.map((t) => {
+    const cacheKey = `${t}:${cfg.city}:${cfg.favoriteTeam}`;
+    const existing = sectionCache.get(cacheKey);
+    return !existing || forceRefresh ? collectSection(t, cfg) : Promise.resolve(existing);
+  });
+
+  await Promise.race([
+    Promise.allSettled(jobs),
+    new Promise((resolve) => setTimeout(resolve, 16000)),
+  ]);
+
   const sections: Record<string, StoredSection> = {};
   for (const t of sourceTabs) {
     const cacheKey = `${t}:${cfg.city}:${cfg.favoriteTeam}`;
-    const existing = sectionCache.get(cacheKey);
-    sections[t] = !existing || forceRefresh ? await collectSection(t, cfg) : existing;
+    sections[t] = sectionCache.get(cacheKey) || {
+      tab: t,
+      updatedLabel: formatUpdatedLabelSp(),
+      articles: [],
+      teamArticles: [],
+      videos: [],
+      shorts: [],
+    };
   }
 
   const selected: StoredArticle[] = [];
@@ -284,7 +316,6 @@ export async function buildTop20(cfg: UserConfigInput, forceRefresh = false): Pr
     for (const item of pool) {
       if (added >= limit) break;
       if (new Date(item.publishedAtIso).getTime() < cutoff24h) continue;
-      // NA TOP 20 NUNCA DUPLICA (nem exceção financeira)
       if (selected.some((s) => areDuplicates(s, item))) continue;
       selected.push({ ...item, originBadge: badge });
       added++;
@@ -293,7 +324,7 @@ export async function buildTop20(cfg: UserConfigInput, forceRefresh = false): Pr
 
   const teamPool = sections.futebol.teamArticles;
   const teamCount = Math.min(4, Math.max(3, teamPool.length));
-  const absorbDelta = teamCount === 4 ? 1 : 0; // Mundo/Economia/Tecnologia absorve variação para total 20
+  const absorbDelta = teamCount === 4 ? 1 : 0;
 
   pickUnique(sections.brasil.articles, 4, "Brasil");
   pickUnique(sections.mundo.articles, 3 - absorbDelta, "Mundo");
@@ -303,13 +334,16 @@ export async function buildTop20(cfg: UserConfigInput, forceRefresh = false): Pr
   pickUnique(sections.tecnologia.articles, 3, "Tecnologia");
   pickUnique(sections.famosos.articles, 1, "Famosos");
 
-  // Prioriza geração de áudio da Top 20 primeiro
-  const voice = cfg.ttsVoice || process.env.DEFAULT_TTS_VOICE || "pt-BR-Neural2-B";
-  for (const art of selected) {
-    if (!art.audioUrl) {
-      art.audioUrl = await ensureArticleAudio(art.slug, art.title, art.summary, art.sourceName, voice);
-      art.audioStatus = art.audioUrl ? "ready" : "failed";
-    }
+  if (process.env.GOOGLE_TTS_API_KEY) {
+    const voice = cfg.ttsVoice || process.env.DEFAULT_TTS_VOICE || "pt-BR-Neural2-B";
+    void Promise.all(
+      selected.map(async (art) => {
+        if (!art.audioUrl) {
+          art.audioUrl = await ensureArticleAudio(art.slug, art.title, art.summary, art.sourceName, voice);
+          art.audioStatus = art.audioUrl ? "ready" : "failed";
+        }
+      })
+    );
   }
 
   cleanupExpiredAudios(new Set(selected.map((s) => s.slug)));
